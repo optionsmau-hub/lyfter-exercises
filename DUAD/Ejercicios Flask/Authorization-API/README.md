@@ -1,9 +1,10 @@
 # Fruit Store API - Authorization Exercise
 
 Flask API that extends the guided JWT authentication exercise with role-based
-authorization (`admin` / `user`), a product CRUD, a purchase flow and an
-invoice listing. All database access goes through SQLAlchemy (repository
-pattern), no raw SQL. Tokens are signed with **RS256**.
+authorization (`admin` / `user`), a product CRUD, a purchase flow, an
+invoice listing, a per-user contact book, short-lived access tokens with
+refresh tokens, and a login history log. All database access goes through
+SQLAlchemy (repository pattern), no raw SQL. Tokens are signed with **RS256**.
 
 ## Setup
 
@@ -49,8 +50,8 @@ for any plaintext password to use in request bodies).
 
 | Role  | Access                                                                 |
 |-------|-------------------------------------------------------------------------|
-| admin | Every endpoint, including the product CRUD.                             |
-| user  | `/register`, `/login`, `/me`, `/refresh`, purchasing products, `/invoices`. |
+| admin | Every endpoint: product CRUD, every user's contacts, and login history. |
+| user  | `/register`, `/login`, `/me`, `/refresh-token`, purchasing products, `/invoices`, and only their own contacts. |
 
 ## Endpoints
 
@@ -58,9 +59,9 @@ for any plaintext password to use in request bodies).
 |------------------------------------|--------|----------------|------------------------------------------------|
 | `/liveness`                        | GET    | No             | Confirms the service is running.                |
 | `/register`                        | POST   | No             | Creates a `user` and returns tokens.             |
-| `/login`                           | POST   | No             | Validates credentials and returns tokens.        |
+| `/login`                           | POST   | No             | Validates credentials, logs the attempt, returns tokens. |
 | `/me`                              | GET    | Any role       | Returns the authenticated user's data.           |
-| `/refresh`                         | POST   | No (refresh token in body) | Returns a new token pair.      |
+| `/refresh-token`                   | POST   | No (refresh token in body) | Returns a new token pair.      |
 | `/products`                        | POST   | admin          | Creates a product.                               |
 | `/products`                        | GET    | admin          | Lists all products.                              |
 | `/products/<id>`                   | GET    | admin          | Gets a single product.                           |
@@ -68,6 +69,25 @@ for any plaintext password to use in request bodies).
 | `/products/<id>`                   | DELETE | admin          | Deletes a product.                               |
 | `/products/<id>/purchase`          | POST   | Any role       | Buys a product, decreases stock, creates an invoice. |
 | `/invoices`                        | GET    | Any role       | Lists the invoices of the authenticated user.    |
+| `/contacts`                        | POST   | Any role       | Creates a contact owned by the authenticated user. |
+| `/contacts`                        | GET    | Any role       | admin: every contact. user: only their own.      |
+| `/contacts/<id>`                   | GET    | Any role (owner or admin) | Gets a single contact.              |
+| `/contacts/<id>`                   | PUT    | Any role (owner or admin) | Updates a contact.                  |
+| `/contacts/<id>`                   | DELETE | Any role (owner or admin) | Deletes a contact.                  |
+| `/login-history`                   | GET    | admin          | Lists login attempts; `?user_id=<id>` filters to one user. |
+
+## Tokens
+
+Access tokens expire after **15 minutes** and refresh tokens after **7
+days** (`jwt_manager.py`). `POST /refresh-token` exchanges a valid, non-expired
+refresh token for a brand new access/refresh pair, without needing the
+username/password again.
+
+## Login history
+
+Every call to `/login` is recorded in the `login_history` table (username,
+IP address, whether it succeeded, and timestamp), even failed attempts where
+the username doesn't exist. Only an admin can read it, via `/login-history`.
 
 ## Testing with curl
 
@@ -119,6 +139,30 @@ curl http://127.0.0.1:5000/products/999 -H "Authorization: Bearer <ADMIN_TOKEN>"
 curl -X POST http://127.0.0.1:5000/products/1/purchase \
   -H "Authorization: Bearer <USER_TOKEN>" -H "Content-Type: application/json" \
   -d '{"quantity":999999}'
+
+# User creates a contact
+curl -X POST http://127.0.0.1:5000/contacts \
+  -H "Authorization: Bearer <USER_TOKEN>" -H "Content-Type: application/json" \
+  -d '{"name":"Jane Smith","phone":"+1 555 0100","email":"jane@example.com"}'
+
+# User only sees their own contacts; admin sees everyone's
+curl http://127.0.0.1:5000/contacts -H "Authorization: Bearer <USER_TOKEN>"
+curl http://127.0.0.1:5000/contacts -H "Authorization: Bearer <ADMIN_TOKEN>"
+
+# A different user trying to read/delete someone else's contact -> 403
+curl http://127.0.0.1:5000/contacts/1 -H "Authorization: Bearer <OTHER_USER_TOKEN>"
+
+# Exchange a refresh token for a new pair
+curl -X POST http://127.0.0.1:5000/refresh-token \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<REFRESH_TOKEN>"}'
+
+# Admin reviews the login history (every user, or one user with ?user_id=)
+curl http://127.0.0.1:5000/login-history -H "Authorization: Bearer <ADMIN_TOKEN>"
+curl "http://127.0.0.1:5000/login-history?user_id=2" -H "Authorization: Bearer <ADMIN_TOKEN>"
+
+# A regular user trying to read the login history -> 403
+curl http://127.0.0.1:5000/login-history -H "Authorization: Bearer <USER_TOKEN>"
 ```
 
 All of the above cases were manually verified while building this exercise
