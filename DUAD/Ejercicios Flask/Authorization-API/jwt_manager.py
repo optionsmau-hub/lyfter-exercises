@@ -31,6 +31,10 @@ class JWTManager:
     def generate_tokens(self, user_id):
         access_token = self.encode({"id": user_id, "type": "access"}, self.access_expiration)
         refresh_token = self.encode({"id": user_id, "type": "refresh"}, self.refresh_expiration)
+        # encode() already logged the underlying error; raise here so callers
+        # never respond with 200 and a null access_token/refresh_token.
+        if access_token is None or refresh_token is None:
+            raise RuntimeError("Failed to generate JWT tokens")
         return access_token, refresh_token
 
     def decode_token(self, token, expected_type):

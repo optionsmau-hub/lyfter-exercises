@@ -3,6 +3,7 @@ from datetime import date
 
 from flask import Flask, request, jsonify, g
 
+from db import engine
 from user_repository import user_repository
 from product_repository import product_repository
 from invoice_repository import invoice_repository
@@ -204,6 +205,8 @@ def update_product(product_id):
     fields = {}
 
     if "name" in data:
+        if data["name"] is None:
+            return jsonify(error="name must not be null"), 400
         fields["name"] = data["name"]
 
     if "price" in data:
@@ -268,20 +271,27 @@ def purchase_product(product_id):
     if quantity <= 0:
         return jsonify(error="Quantity must be greater than zero"), 400
 
-    # The availability check and the decrement happen atomically in the DB,
-    # so two concurrent purchases can't both oversell the same stock.
-    decremented = product_repository.decrease_stock(product_id, quantity)
-    if decremented is None:
-        return jsonify(error="Not enough stock available"), 400
-
     total = product.price * quantity
-    new_invoice = invoice_repository.create(
-        user_id=g.current_user.id,
-        product_id=product.id,
-        quantity=quantity,
-        unit_price=product.price,
-        total=total,
-    )
+
+    # The stock decrement and the invoice creation run inside one DB
+    # transaction: if either step fails, both are rolled back together, so
+    # stock is never debited without a matching invoice.
+    with engine.begin() as conn:
+        # The availability check and the decrement happen atomically in the
+        # DB, so two concurrent purchases can't both oversell the same stock.
+        decremented = product_repository.decrease_stock(product_id, quantity, conn=conn)
+        if decremented is None:
+            return jsonify(error="Not enough stock available"), 400
+
+        new_invoice = invoice_repository.create(
+            user_id=g.current_user.id,
+            product_id=product.id,
+            quantity=quantity,
+            unit_price=product.price,
+            total=total,
+            conn=conn,
+        )
+
     return jsonify(serialize_invoice(new_invoice)), 201
 
 
@@ -359,10 +369,16 @@ def update_contact(contact_id):
 
     fields = {}
     if "name" in data:
+        if data["name"] is None:
+            return jsonify(error="name must not be null"), 400
         fields["name"] = data["name"]
     if "phone" in data:
+        if data["phone"] is None:
+            return jsonify(error="phone must not be null"), 400
         fields["phone"] = data["phone"]
     if "email" in data:
+        if data["email"] is None:
+            return jsonify(error="email must not be null"), 400
         fields["email"] = data["email"]
 
     if not fields:
