@@ -4,3 +4,4 @@ __pycache__/
 app.db
 private_key.pem
 public_key.pem
+.env

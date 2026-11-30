@@ -3,6 +3,7 @@ from datetime import date
 
 from flask import Flask, request, jsonify, g
 
+import cache
 from db import engine
 from user_repository import user_repository
 from product_repository import product_repository
@@ -171,24 +172,39 @@ def create_product():
         return jsonify(error="price and quantity must not be negative"), 400
 
     new_product = product_repository.create(name, price, parsed_entry_date, quantity)
+    # A new product doesn't invalidate any single product's cache entry,
+    # but it does make the cached "all products" list stale.
+    cache.delete_product_list()
     return jsonify(serialize_product(new_product)), 201
 
 
 @app.route("/products", methods=["GET"])
 @roles_required("admin")
 def get_products():
+    cached_products = cache.get_product_list()
+    if cached_products is not None:
+        return jsonify(cached_products)
+
     products = product_repository.get_all()
-    return jsonify([serialize_product(product) for product in products])
+    serialized_products = [serialize_product(product) for product in products]
+    cache.set_product_list(serialized_products)
+    return jsonify(serialized_products)
 
 
 @app.route("/products/<int:product_id>", methods=["GET"])
 @roles_required("admin")
 def get_product(product_id):
+    cached_product = cache.get_product(product_id)
+    if cached_product is not None:
+        return jsonify(cached_product)
+
     product = product_repository.get_by_id(product_id)
     if product is None:
         return jsonify(error="Product not found"), 404
 
-    return jsonify(serialize_product(product))
+    serialized_product = serialize_product(product)
+    cache.set_product(product_id, serialized_product)
+    return jsonify(serialized_product)
 
 
 @app.route("/products/<int:product_id>", methods=["PUT"])
@@ -235,6 +251,11 @@ def update_product(product_id):
         return jsonify(error="No valid fields to update"), 400
 
     updated_product = product_repository.update(product_id, **fields)
+    # Only this product's own cache entry goes stale; other products'
+    # cached entries are untouched. The list cache is invalidated too,
+    # since it embeds a copy of this product's data.
+    cache.delete_product(product_id)
+    cache.delete_product_list()
     return jsonify(serialize_product(updated_product))
 
 
@@ -246,6 +267,8 @@ def delete_product(product_id):
         return jsonify(error="Product not found"), 404
 
     product_repository.delete(product_id)
+    cache.delete_product(product_id)
+    cache.delete_product_list()
     return "", 204
 
 
@@ -292,6 +315,10 @@ def purchase_product(product_id):
             conn=conn,
         )
 
+    # A purchase changes the product's quantity, so it must invalidate the
+    # same cache entries as any other update to that product.
+    cache.delete_product(product_id)
+    cache.delete_product_list()
     return jsonify(serialize_invoice(new_invoice)), 201
 
 
