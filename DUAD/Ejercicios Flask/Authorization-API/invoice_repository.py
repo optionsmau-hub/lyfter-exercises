@@ -9,7 +9,7 @@ class InvoiceRepository:
     def __init__(self, engine):
         self.engine = engine
 
-    def create(self, user_id, product_id, quantity, unit_price, total):
+    def create(self, user_id, product_id, quantity, unit_price, total, conn=None):
         stmt = (
             insert(invoice_table)
             .values(
@@ -22,6 +22,11 @@ class InvoiceRepository:
             )
             .returning(invoice_table)
         )
+        # When called with an existing connection, it runs as part of the
+        # caller's transaction instead of committing on its own.
+        if conn is not None:
+            return conn.execute(stmt).first()
+
         with self.engine.connect() as conn:
             result = conn.execute(stmt)
             row = result.first()

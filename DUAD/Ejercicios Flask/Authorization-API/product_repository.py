@@ -44,7 +44,7 @@ class ProductRepository:
             conn.commit()
             return row
 
-    def decrease_stock(self, product_id, amount):
+    def decrease_stock(self, product_id, amount, conn=None):
         # The quantity >= amount check runs inside the same atomic UPDATE,
         # so two concurrent purchases can't both pass a separate pre-check
         # and oversell the stock.
@@ -54,6 +54,11 @@ class ProductRepository:
             .values(quantity=product_table.c.quantity - amount)
             .returning(product_table.c.id)
         )
+        # When called with an existing connection, it runs as part of the
+        # caller's transaction instead of committing on its own.
+        if conn is not None:
+            return conn.execute(stmt).first()
+
         with self.engine.connect() as conn:
             result = conn.execute(stmt)
             row = result.first()

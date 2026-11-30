@@ -3,9 +3,12 @@ from datetime import date
 
 from flask import Flask, request, jsonify, g
 
+from db import engine
 from user_repository import user_repository
 from product_repository import product_repository
 from invoice_repository import invoice_repository
+from contact_repository import contact_repository
+from login_history_repository import login_history_repository
 from jwt_manager import jwt_manager
 from auth_decorators import jwt_required, roles_required
 
@@ -30,6 +33,27 @@ def serialize_invoice(invoice):
         "unit_price": invoice.unit_price,
         "total": invoice.total,
         "created_at": invoice.created_at.isoformat(),
+    }
+
+
+def serialize_contact(contact):
+    return {
+        "id": contact.id,
+        "user_id": contact.user_id,
+        "name": contact.name,
+        "phone": contact.phone,
+        "email": contact.email,
+    }
+
+
+def serialize_login_history(entry):
+    return {
+        "id": entry.id,
+        "user_id": entry.user_id,
+        "username": entry.username,
+        "ip_address": entry.ip_address,
+        "successful": entry.successful,
+        "created_at": entry.created_at.isoformat(),
     }
 
 
@@ -75,10 +99,15 @@ def login():
     if username is None or password is None:
         return jsonify(error="Username and password are required"), 400
 
+    ip_address = request.remote_addr or "0.0.0.0"
     user = user_repository.get_by_credentials(username, password)
     if user is None:
+        login_history_repository.create(username=username, ip_address=ip_address, successful=False)
         return jsonify(error="Invalid username or password"), 401
 
+    login_history_repository.create(
+        username=username, ip_address=ip_address, successful=True, user_id=user.id
+    )
     access_token, refresh_token = jwt_manager.generate_tokens(user.id)
     return jsonify(access_token=access_token, refresh_token=refresh_token)
 
@@ -90,7 +119,7 @@ def me():
     return jsonify(id=user.id, username=user.username, role=user.role)
 
 
-@app.route("/refresh", methods=["POST"])
+@app.route("/refresh-token", methods=["POST"])
 def refresh():
     data = request.get_json(silent=True)
     if data is None:
@@ -176,6 +205,8 @@ def update_product(product_id):
     fields = {}
 
     if "name" in data:
+        if data["name"] is None:
+            return jsonify(error="name must not be null"), 400
         fields["name"] = data["name"]
 
     if "price" in data:
@@ -240,20 +271,27 @@ def purchase_product(product_id):
     if quantity <= 0:
         return jsonify(error="Quantity must be greater than zero"), 400
 
-    # The availability check and the decrement happen atomically in the DB,
-    # so two concurrent purchases can't both oversell the same stock.
-    decremented = product_repository.decrease_stock(product_id, quantity)
-    if decremented is None:
-        return jsonify(error="Not enough stock available"), 400
-
     total = product.price * quantity
-    new_invoice = invoice_repository.create(
-        user_id=g.current_user.id,
-        product_id=product.id,
-        quantity=quantity,
-        unit_price=product.price,
-        total=total,
-    )
+
+    # The stock decrement and the invoice creation run inside one DB
+    # transaction: if either step fails, both are rolled back together, so
+    # stock is never debited without a matching invoice.
+    with engine.begin() as conn:
+        # The availability check and the decrement happen atomically in the
+        # DB, so two concurrent purchases can't both oversell the same stock.
+        decremented = product_repository.decrease_stock(product_id, quantity, conn=conn)
+        if decremented is None:
+            return jsonify(error="Not enough stock available"), 400
+
+        new_invoice = invoice_repository.create(
+            user_id=g.current_user.id,
+            product_id=product.id,
+            quantity=quantity,
+            unit_price=product.price,
+            total=total,
+            conn=conn,
+        )
+
     return jsonify(serialize_invoice(new_invoice)), 201
 
 
@@ -263,6 +301,126 @@ def get_invoices():
     # Always scoped to the authenticated user; never filterable by an external id
     invoices = invoice_repository.get_by_user_id(g.current_user.id)
     return jsonify([serialize_invoice(invoice) for invoice in invoices])
+
+
+# ---------------------------------------------------------------------------
+# Contacts (admin: all users' contacts, user: only their own)
+# ---------------------------------------------------------------------------
+
+def _is_owner_or_admin(contact):
+    return g.current_user.role == "admin" or contact.user_id == g.current_user.id
+
+
+@app.route("/contacts", methods=["POST"])
+@jwt_required
+def create_contact():
+    data = request.get_json(silent=True)
+    if data is None:
+        return jsonify(error="Request body must be valid JSON"), 400
+
+    name = data.get("name")
+    phone = data.get("phone")
+    email = data.get("email")
+
+    if name is None or phone is None or email is None:
+        return jsonify(error="name, phone and email are required"), 400
+
+    new_contact = contact_repository.create(g.current_user.id, name, phone, email)
+    return jsonify(serialize_contact(new_contact)), 201
+
+
+@app.route("/contacts", methods=["GET"])
+@jwt_required
+def get_contacts():
+    if g.current_user.role == "admin":
+        contacts = contact_repository.get_all()
+    else:
+        contacts = contact_repository.get_by_user_id(g.current_user.id)
+
+    return jsonify([serialize_contact(contact) for contact in contacts])
+
+
+@app.route("/contacts/<int:contact_id>", methods=["GET"])
+@jwt_required
+def get_contact(contact_id):
+    contact = contact_repository.get_by_id(contact_id)
+    if contact is None:
+        return jsonify(error="Contact not found"), 404
+
+    if not _is_owner_or_admin(contact):
+        return jsonify(error="You don't have permission to access this resource"), 403
+
+    return jsonify(serialize_contact(contact))
+
+
+@app.route("/contacts/<int:contact_id>", methods=["PUT"])
+@jwt_required
+def update_contact(contact_id):
+    contact = contact_repository.get_by_id(contact_id)
+    if contact is None:
+        return jsonify(error="Contact not found"), 404
+
+    if not _is_owner_or_admin(contact):
+        return jsonify(error="You don't have permission to access this resource"), 403
+
+    data = request.get_json(silent=True)
+    if data is None:
+        return jsonify(error="Request body must be valid JSON"), 400
+
+    fields = {}
+    if "name" in data:
+        if data["name"] is None:
+            return jsonify(error="name must not be null"), 400
+        fields["name"] = data["name"]
+    if "phone" in data:
+        if data["phone"] is None:
+            return jsonify(error="phone must not be null"), 400
+        fields["phone"] = data["phone"]
+    if "email" in data:
+        if data["email"] is None:
+            return jsonify(error="email must not be null"), 400
+        fields["email"] = data["email"]
+
+    if not fields:
+        return jsonify(error="No valid fields to update"), 400
+
+    updated_contact = contact_repository.update(contact_id, **fields)
+    return jsonify(serialize_contact(updated_contact))
+
+
+@app.route("/contacts/<int:contact_id>", methods=["DELETE"])
+@jwt_required
+def delete_contact(contact_id):
+    contact = contact_repository.get_by_id(contact_id)
+    if contact is None:
+        return jsonify(error="Contact not found"), 404
+
+    if not _is_owner_or_admin(contact):
+        return jsonify(error="You don't have permission to access this resource"), 403
+
+    contact_repository.delete(contact_id)
+    return "", 204
+
+
+# ---------------------------------------------------------------------------
+# Login history (admin only)
+# ---------------------------------------------------------------------------
+
+@app.route("/login-history", methods=["GET"])
+@roles_required("admin")
+def get_login_history():
+    user_id = request.args.get("user_id")
+
+    if user_id is not None:
+        try:
+            user_id = int(user_id)
+        except ValueError:
+            return jsonify(error="Invalid user_id"), 400
+        history = login_history_repository.get_by_user_id(user_id)
+    else:
+        history = login_history_repository.get_all()
+
+    return jsonify([serialize_login_history(entry) for entry in history])
 
 
 if __name__ == "__main__":
