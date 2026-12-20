@@ -104,6 +104,11 @@ username/password again.
 - `products:all` caches the serialized list returned by `GET /products`.
 - `product:<id>` caches one serialized product, for `GET /products/<id>`.
 
+The keys and the JSON (de)serialization live in a generic `EntityCache`
+class that takes the entity's key prefix and list key, so products use
+`EntityCache("product", "products:all")` and caching another entity only
+needs a new instance (e.g. `EntityCache("invoice", "invoices:all")`).
+
 Each cache entry expires on its own after `CACHE_TTL_SECONDS` (300 seconds /
 5 minutes by default), but writes also invalidate it immediately so a
 reader never sees stale data in between:

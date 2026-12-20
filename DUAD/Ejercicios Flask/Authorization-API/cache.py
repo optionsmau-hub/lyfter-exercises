@@ -17,10 +17,6 @@ CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "300"))
 
 redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 
-PRODUCT_KEY_TEMPLATE = "product:{product_id}"
-PRODUCT_LIST_KEY = "products:all"
-
-
 def _safe_get(key):
     # A cache outage must not take the API down with it: a Redis error is
     # treated as a cache miss so the caller falls back to the database.
@@ -45,27 +41,46 @@ def _safe_delete(*keys):
         logger.warning("Redis DELETE failed for keys %s", keys, exc_info=True)
 
 
-def get_product(product_id):
-    cached = _safe_get(PRODUCT_KEY_TEMPLATE.format(product_id=product_id))
-    return json.loads(cached) if cached is not None else None
+class EntityCache:
+    """Cache-aside helper for one entity, built around its key prefix.
+
+    Each entity gets one key per item ("<prefix>:<id>") plus one key for
+    the whole serialized list. Caching another entity only takes a new
+    instance, e.g. EntityCache("invoice", "invoices:all").
+    """
+
+    def __init__(self, prefix, list_key):
+        self.prefix = prefix
+        self.list_key = list_key
+
+    def _item_key(self, item_id):
+        return f"{self.prefix}:{item_id}"
+
+    def get(self, item_id):
+        cached = _safe_get(self._item_key(item_id))
+        return json.loads(cached) if cached is not None else None
+
+    def set(self, item_id, data):
+        _safe_set(self._item_key(item_id), json.dumps(data))
+
+    def delete(self, item_id):
+        _safe_delete(self._item_key(item_id))
+
+    def get_list(self):
+        cached = _safe_get(self.list_key)
+        return json.loads(cached) if cached is not None else None
+
+    def set_list(self, data):
+        _safe_set(self.list_key, json.dumps(data))
+
+    def delete_list(self):
+        _safe_delete(self.list_key)
+
+    def invalidate(self, item_id):
+        # A write to one item stales its own entry and the list that
+        # contains it, but never another item's entry. Both keys go in a
+        # single DELETE so Redis is hit once.
+        _safe_delete(self._item_key(item_id), self.list_key)
 
 
-def set_product(product_id, data):
-    _safe_set(PRODUCT_KEY_TEMPLATE.format(product_id=product_id), json.dumps(data))
-
-
-def delete_product(product_id):
-    _safe_delete(PRODUCT_KEY_TEMPLATE.format(product_id=product_id))
-
-
-def get_product_list():
-    cached = _safe_get(PRODUCT_LIST_KEY)
-    return json.loads(cached) if cached is not None else None
-
-
-def set_product_list(data):
-    _safe_set(PRODUCT_LIST_KEY, json.dumps(data))
-
-
-def delete_product_list():
-    _safe_delete(PRODUCT_LIST_KEY)
+product_cache = EntityCache("product", "products:all")
