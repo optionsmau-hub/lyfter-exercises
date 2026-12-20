@@ -53,6 +53,15 @@ pip install -r requirements.txt
 
    The API is available at `http://127.0.0.1:5000`.
 
+## Error responses
+
+Every endpoint error is returned as JSON (`{"error": "..."}`) with the matching HTTP
+status: 400 for invalid input, 401 for a missing/invalid/expired token, 403
+for the wrong role or someone else's resource, 404 for a missing resource,
+and 500 for any unexpected server error. The 500 handler never exposes
+internal details to the client; the traceback is only written to the server
+log.
+
 ## Password hashing
 
 Like in the guided exercise, passwords are hashed client-side with **MD5**

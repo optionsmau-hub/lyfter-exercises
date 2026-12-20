@@ -16,6 +16,13 @@ from auth_decorators import jwt_required, roles_required
 app = Flask("fruit-store-service")
 
 
+@app.errorhandler(500)
+def internal_server_error(error):
+    # Flask already logs the original traceback before calling this handler;
+    # the client only gets a generic JSON body, never internal details.
+    return jsonify(error="Internal server error"), 500
+
+
 def serialize_product(product):
     return {
         "id": product.id,
